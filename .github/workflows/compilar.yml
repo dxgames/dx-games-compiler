@@ -58,7 +58,7 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           accept-android-sdk-licenses: true
-        - name: Instalar paquetes obligatorios del SDK
+      - name: Instalar paquetes obligatorios del SDK
         run: |
           sdkmanager "platforms;android-34"
           sdkmanager "platforms;android-35"
