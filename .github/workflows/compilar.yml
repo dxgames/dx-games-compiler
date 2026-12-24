@@ -54,19 +54,41 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
+      # No debe detener el flujo: sin "packages", setup-android intenta
+      # instalar por defecto el paquete "tools", que ya no existe
+      # ("Warning: Failed to find package 'tools'") y el paso falla.
+      # Se pide solo "platform-tools" y, aun si eso fallara, los paquetes
+      # obligatorios se instalan en el paso siguiente con reintentos.
       - name: Configurar Android SDK
+        continue-on-error: true
         uses: android-actions/setup-android@v3
         with:
           accept-android-sdk-licenses: true
+          packages: "platform-tools"
+
       - name: Instalar paquetes obligatorios del SDK
         run: |
-          sdkmanager "platforms;android-34"
-          sdkmanager "platforms;android-35"
-          sdkmanager "platforms;android-36"
-          sdkmanager "build-tools;34.0.0"
-          sdkmanager "build-tools;35.0.0"
-          sdkmanager "build-tools;36.0.0"
+          instalar_con_reintento() {
+            paquete="$1"
+            for intento in 1 2 3; do
+              echo "Instalando $paquete (intento $intento de 3)..."
+              if sdkmanager "$paquete"; then
+                return 0
+              fi
+              echo "::warning::Fallo al instalar $paquete en el intento $intento."
+              sleep 10
+            done
+            echo "::error::No se pudo instalar el paquete obligatorio $paquete tras 3 intentos."
+            return 1
+          }
+          instalar_con_reintento "platforms;android-34"
+          instalar_con_reintento "platforms;android-35"
+          instalar_con_reintento "platforms;android-36"
+          instalar_con_reintento "build-tools;34.0.0"
+          instalar_con_reintento "build-tools;35.0.0"
+          instalar_con_reintento "build-tools;36.0.0"
 
+      # Opcional: nunca debe detener el flujo.
       - name: Instalar plataforma Android 37 (opcional)
         continue-on-error: true
         run: sdkmanager "platforms;android-37" || true
