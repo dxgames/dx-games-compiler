@@ -58,7 +58,7 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           accept-android-sdk-licenses: true
-          packages: "platforms;android-34 platforms;android-35 build-tools;34.0.0 build-tools;35.0.0"
+          packages: "platforms;android-34 platforms;android-35 platforms;android-36 platforms;android-37 build-tools;34.0.0 build-tools;35.0.0 build-tools;36.0.0"
 
       - name: Aceptar licencias y preparar local.properties
         run: |
@@ -70,6 +70,15 @@ jobs:
           fi
           java -version
           gradle --version
+
+      - name: Generar debug.keystore si no existe
+        run: |
+          if [ ! -f "$PROJECT_DIR/debug.keystore" ]; then
+            echo "No se encontró debug.keystore en la raíz del proyecto; generando uno de debug estándar..."
+            keytool -genkeypair -v -keystore "$PROJECT_DIR/debug.keystore" -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+          else
+            echo "Ya existe debug.keystore en la raíz del proyecto; se conserva."
+          fi
 
       - name: Compilar assembleDebug
         working-directory: ${{ env.PROJECT_DIR }}
