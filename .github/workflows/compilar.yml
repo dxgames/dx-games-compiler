@@ -91,6 +91,18 @@ jobs:
             echo "Ya existe debug.keystore en la raíz del proyecto; se conserva."
           fi
 
+      - name: Ajustar compileSdk y targetSdk mayores a 36 a 36
+        run: |
+          echo "Ajustando compileSdk/targetSdk mayores a 36 a 36 en el proyecto descargado..."
+          find "$PROJECT_DIR" -type d -name build -prune -o \( -name "build.gradle" -o -name "build.gradle.kts" \) -type f -print0 | while IFS= read -r -d '' archivo; do
+            echo "Revisando: $archivo"
+            grep -nE '(compileSdk|targetSdk)' "$archivo" || true
+            perl -i -pe 's/\b(compileSdkVersion|compileSdk|targetSdkVersion|targetSdk)(\s*=?\s*\(?\s*["\x27]?\s*)(?:3[7-9]|[4-9][0-9]|[1-9][0-9]{2,})\b/${1}${2}36/g' "$archivo"
+            echo "Después del ajuste en: $archivo"
+            grep -nE '(compileSdk|targetSdk)' "$archivo" || true
+          done
+          echo "Ajuste automático de SDK completado (máximo 36)."
+
       - name: Compilar assembleDebug
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
