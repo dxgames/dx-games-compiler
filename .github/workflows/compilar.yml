@@ -12,6 +12,7 @@ jobs:
   compilar:
     name: Compilar APK (assembleDebug)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Descargar el ZIP del proyecto
         run: |
@@ -81,12 +82,13 @@ jobs:
             echo "::error::No se pudo instalar el paquete obligatorio $paquete tras 3 intentos."
             return 1
           }
-          instalar_con_reintento "platforms;android-34"
-          instalar_con_reintento "platforms;android-35"
-          instalar_con_reintento "platforms;android-36"
-          instalar_con_reintento "build-tools;34.0.0"
-          instalar_con_reintento "build-tools;35.0.0"
-          instalar_con_reintento "build-tools;36.0.0"
+          SDK=$(grep -rhoE '(compileSdk|targetSdk)[^0-9]*[0-9]+' "$PROJECT_DIR" --include='build.gradle' --include='build.gradle.kts' 2>/dev/null | grep -oE '[0-9]+' | sort -n | tail -1)
+          [ -z "$SDK" ] && SDK=36
+          [ "$SDK" -gt 36 ] && SDK=36
+          [ "$SDK" -lt 34 ] && SDK=34
+          echo "SDK necesario: $SDK"
+          instalar_con_reintento "platforms;android-$SDK"
+          instalar_con_reintento "build-tools;$SDK.0.0"
 
       # Opcional: nunca debe detener el flujo.
       - name: Instalar plataforma Android 37 (opcional)
@@ -131,7 +133,11 @@ jobs:
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
           fi
-          gradle assembleDebug --stacktrace
+          if [ -f "./gradlew" ]; then
+            ./gradlew assembleDebug --stacktrace --build-cache --parallel
+          else
+            gradle assembleDebug --stacktrace --build-cache --parallel
+          fi
 
       - name: Subir los APK como artifact
         uses: actions/upload-artifact@v4
