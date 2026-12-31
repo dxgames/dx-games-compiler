@@ -164,3 +164,5 @@ jobs:
           name: DX-GAMES-COMPILER
           path: "**/*.apk"
           if-no-files-found: error
+          retention-days: 1
+        
