@@ -1,0 +1,792 @@
+name: Lumi Rescate Privado (APK)
+
+on:
+  workflow_dispatch:
+    inputs:
+      asset_id:
+        description: "ID del asset temporal en release privado"
+        required: false
+        type: string
+      expected_sha256:
+        description: "SHA-256 esperado del APK"
+        required: false
+        type: string
+      project_zip_url:
+        description: "URL HTTPS opcional del ZIP de rescate"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  rescue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Instalar JDK 17 y utilidades fijadas
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Descargar paquete temporal privado
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_ID: ${{ github.event.inputs.asset_id }}
+          PROJECT_ZIP_URL: ${{ github.event.inputs.project_zip_url }}
+        run: |
+          mkdir -p work
+          if [ -n "$PROJECT_ZIP_URL" ]; then
+            curl -fsSL "$PROJECT_ZIP_URL" -o work/rescue_input.zip
+          elif [ -n "$ASSET_ID" ]; then
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+                 -H "Accept: application/octet-stream" \
+                 "https://api.github.com/repos/${{ github.repository }}/releases/assets/$ASSET_ID" \
+                 -o work/rescue_input.zip
+          else
+            echo "ERROR: Falta asset_id o project_zip_url"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, zipfile
+          os.makedirs("work/in", exist_ok=True)
+          with zipfile.ZipFile("work/rescue_input.zip") as z:
+              for m in z.infolist():
+                  name = m.filename.replace("\\", "/")
+                  if name.startswith("/") or ".." in name.split("/"):
+                      raise SystemExit("Zip Slip detectado")
+                  z.extract(m, "work/in")
+          PY
+
+      - name: Verificar hash SHA-256 y lista blanca de recipe.json
+        env:
+          EXPECTED_SHA: ${{ github.event.inputs.expected_sha256 }}
+        run: |
+          ACTUAL_SHA=$(sha256sum work/in/input.apk | awk '{print $1}')
+          echo "Esperado: $EXPECTED_SHA"
+          echo "Actual:   $ACTUAL_SHA"
+          if [ -n "$EXPECTED_SHA" ] && [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: SHA-256 no coincide"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          ALLOWED = {
+            "manifest.setTargetSdk", "manifest.removeMaxSdk", "manifest.setExported",
+            "manifest.aspectRatio", "dex.neutralizeTelephony", "dex.guardDataVerifier",
+            "activity.immersive", "diagnostic.logger", "icon.replace"
+          }
+          with open("work/in/recipe.json") as f:
+              r = json.load(f)
+          ops = r.get("operations", [])
+          if not ops or any(o not in ALLOWED for o in ops):
+              raise SystemExit(f"Operaciones no permitidas: {ops}")
+          print("Receta verificada:", ops)
+          PY
+
+      - name: Descargar apktool 2.9.3 fijado
+        run: |
+          curl -fsSL "https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar" -o work/apktool.jar
+
+      - name: Aplicar receta whitelisted en smali/DEX y reempaquetar preservando STORED
+        run: |
+          java -jar work/apktool.jar d -f -r work/in/input.apk -o work/dec
+          python3 - <<'PY'
+          import json, os, re, struct, xml.etree.ElementTree as ET
+
+          def detect_launcher_from_axml(axml_bytes: bytes):
+              # Minimal binary AXML parser to read package + LAUNCHER Activity even when apktool -r keeps binary XML
+              if len(axml_bytes) < 8 or struct.unpack_from("<H", axml_bytes, 0)[0] != 0x0003:
+                  return "", None
+              pos = 8
+              strings = []
+              pkg = ""
+              cur_activity = ""
+              cur_in_act = False
+              cur_actions = set()
+              cur_cats = set()
+              launcher_cls = None
+              while pos + 8 <= len(axml_bytes):
+                  ctype, hdr_size, csize = struct.unpack_from("<HHI", axml_bytes, pos)
+                  if csize < 8 or pos + csize > len(axml_bytes):
+                      break
+                  if ctype == 0x0001 and pos + 28 <= len(axml_bytes):
+                      str_count, _, sp_flags, str_start, _ = struct.unpack_from("<IIIII", axml_bytes, pos + 8)
+                      is_utf8 = (sp_flags & 0x100) != 0
+                      off_base = pos + 28
+                      data_base = pos + str_start
+                      for i in range(str_count):
+                          so = struct.unpack_from("<I", axml_bytes, off_base + i * 4)[0]
+                          p = data_base + so
+                          if is_utf8:
+                              if p < pos + csize and (axml_bytes[p] & 0x80): p += 2
+                              else: p += 1
+                              if p < pos + csize:
+                                  if axml_bytes[p] & 0x80:
+                                      blen = ((axml_bytes[p] & 0x7F) << 8) | axml_bytes[p + 1]
+                                      p += 2
+                                  else:
+                                      blen = axml_bytes[p]
+                                      p += 1
+                                  strings.append(axml_bytes[p:p+blen].decode("utf-8", errors="replace"))
+                              else:
+                                  strings.append("")
+                          else:
+                              if p + 2 <= pos + csize:
+                                  clen = struct.unpack_from("<H", axml_bytes, p)[0]
+                                  p += 2
+                                  if clen & 0x8000:
+                                      clen = ((clen & 0x7FFF) << 16) | struct.unpack_from("<H", axml_bytes, p)[0]
+                                      p += 2
+                                  strings.append(axml_bytes[p:p+clen*2].decode("utf-16le", errors="replace"))
+                              else:
+                                  strings.append("")
+                  elif ctype == 0x0102 and pos + 36 <= len(axml_bytes):
+                      name_idx = struct.unpack_from("<I", axml_bytes, pos + 20)[0]
+                      attr_count = struct.unpack_from("<H", axml_bytes, pos + 28)[0]
+                      tag = strings[name_idx] if name_idx < len(strings) else ""
+                      attrs = {}
+                      apos = pos + 36
+                      for _ in range(attr_count):
+                          if apos + 20 > pos + csize: break
+                          a_name_idx = struct.unpack_from("<I", axml_bytes, apos + 4)[0]
+                          a_val_str = struct.unpack_from("<i", axml_bytes, apos + 8)[0]
+                          aname = strings[a_name_idx] if a_name_idx < len(strings) else ""
+                          aval = strings[a_val_str] if 0 <= a_val_str < len(strings) else ""
+                          attrs[aname] = aval
+                          apos += 20
+                      if tag == "manifest" and attrs.get("package"):
+                          pkg = attrs["package"]
+                      elif tag in ("activity", "activity-alias"):
+                          cur_in_act = True
+                          cur_activity = attrs.get("name", "") or attrs.get("targetActivity", "")
+                      elif tag == "intent-filter" and cur_in_act:
+                          cur_actions.clear()
+                          cur_cats.clear()
+                      elif tag == "action" and cur_in_act and attrs.get("name"):
+                          cur_actions.add(attrs["name"])
+                      elif tag == "category" and cur_in_act and attrs.get("name"):
+                          cur_cats.add(attrs["name"])
+                  elif ctype == 0x0103 and pos + 24 <= len(axml_bytes):
+                      name_idx = struct.unpack_from("<I", axml_bytes, pos + 20)[0]
+                      tag = strings[name_idx] if name_idx < len(strings) else ""
+                      if tag == "intent-filter" and cur_in_act:
+                          if "android.intent.action.MAIN" in cur_actions and "android.intent.category.LAUNCHER" in cur_cats and cur_activity:
+                              launcher_cls = cur_activity
+                      elif tag in ("activity", "activity-alias"):
+                          cur_in_act = False
+                  pos += csize
+              return pkg, launcher_cls
+
+          with open("work/in/recipe.json") as f:
+              r = json.load(f)
+          ops = set(r.get("operations", []))
+          manifest_path = "work/dec/AndroidManifest.xml"
+          raw_manifest = open(manifest_path, "rb").read() if os.path.isfile(manifest_path) else b""
+          txt = raw_manifest.decode("utf-8", errors="ignore") if raw_manifest.lstrip().startswith(b"<") else ""
+
+          if "dex.neutralizeTelephony" in ops:
+              repl = {
+                  "Landroid/telephony/TelephonyManager;->getDeviceId()Ljava/lang/String;": "000000000000000",
+                  "Landroid/telephony/TelephonyManager;->getSubscriberId()Ljava/lang/String;": "000000000000000",
+                  "Landroid/telephony/TelephonyManager;->getLine1Number()Ljava/lang/String;": "",
+                  "Landroid/telephony/TelephonyManager;->getImei()Ljava/lang/String;": "000000000000000",
+                  "Landroid/telephony/TelephonyManager;->getMeid()Ljava/lang/String;": "000000000000000",
+                  "Landroid/telephony/TelephonyManager;->getSimSerialNumber()Ljava/lang/String;": "000000000000000",
+              }
+              for root, _, files in os.walk("work/dec"):
+                  if "smali" not in root:
+                      continue
+                  for fn in files:
+                      if not fn.endswith(".smali"):
+                          continue
+                      p = os.path.join(root, fn)
+                      s = open(p, "r", encoding="utf-8").read()
+                      orig = s
+                      for sig, val in repl.items():
+                          pat = re.compile(
+                              r'invoke-(?:virtual|interface)(?:/range)? \{[^}]+\}, ' + re.escape(sig) + r'(?:\s+|\s+\.line\s+\d+\s+)+move-result-object ([vp]\d+)'
+                          )
+                          s = pat.sub(lambda m: f'const-string {m.group(1)}, "{val}"', s)
+                      if s != orig:
+                          open(p, "w", encoding="utf-8").write(s)
+
+          if "activity.immersive" in ops:
+              try:
+                  pkg = r.get("packageName", "")
+                  launcher_cls = None
+                  if txt.lstrip().startswith("<"):
+                      tree = ET.parse(manifest_path)
+                      root_el = tree.getroot()
+                      pkg = root_el.attrib.get("package", pkg)
+                      for act in root_el.findall(".//application/activity"):
+                          for filt in act.findall("intent-filter"):
+                              acts = [a.attrib.get("{http://schemas.android.com/apk/res/android}name", "") for a in filt.findall("action")]
+                              cats = [c.attrib.get("{http://schemas.android.com/apk/res/android}name", "") for c in filt.findall("category")]
+                              if "android.intent.action.MAIN" in acts and "android.intent.category.LAUNCHER" in cats:
+                                  launcher_cls = act.attrib.get("{http://schemas.android.com/apk/res/android}name", "")
+                                  break
+                          if launcher_cls:
+                              break
+                  elif raw_manifest:
+                      axml_pkg, axml_launcher = detect_launcher_from_axml(raw_manifest)
+                      if axml_pkg:
+                          pkg = axml_pkg
+                      launcher_cls = axml_launcher
+
+                  def write_immersive_helper(smali_root):
+                      helper_dir = os.path.join(smali_root, "com", "lumi", "rescue")
+                      os.makedirs(helper_dir, exist_ok=True)
+                      api30_smali = (
+                          ".class final Lcom/lumi/rescue/ImmersiveHelper$Api30;\n"
+                          ".super Ljava/lang/Object;\n"
+                          "\n"
+                          ".method static apply(Landroid/view/Window;)V\n"
+                          "    .locals 3\n"
+                          "    invoke-virtual {p0}, Landroid/view/Window;->getInsetsController()Landroid/view/WindowInsetsController;\n"
+                          "    move-result-object v0\n"
+                          "    if-eqz v0, :cond_done\n"
+                          "    invoke-static {}, Landroid/view/WindowInsets$Type;->statusBars()I\n"
+                          "    move-result v1\n"
+                          "    invoke-static {}, Landroid/view/WindowInsets$Type;->navigationBars()I\n"
+                          "    move-result v2\n"
+                          "    or-int/2addr v1, v2\n"
+                          "    invoke-interface {v0, v1}, Landroid/view/WindowInsetsController;->hide(I)V\n"
+                          "    const/4 v1, 0x2\n"
+                          "    invoke-interface {v0, v1}, Landroid/view/WindowInsetsController;->setSystemBarsBehavior(I)V\n"
+                          "    :cond_done\n"
+                          "    return-void\n"
+                          ".end method\n"
+                      )
+                      vis_smali = (
+                          ".class final Lcom/lumi/rescue/ImmersiveHelper$VisListener;\n"
+                          ".super Ljava/lang/Object;\n"
+                          ".implements Landroid/view/View$OnSystemUiVisibilityChangeListener;\n"
+                          "\n"
+                          ".field private final activityRef:Ljava/lang/ref/WeakReference;\n"
+                          "\n"
+                          ".method constructor <init>(Landroid/app/Activity;)V\n"
+                          "    .locals 1\n"
+                          "    invoke-direct {p0}, Ljava/lang/Object;-><init>()V\n"
+                          "    new-instance v0, Ljava/lang/ref/WeakReference;\n"
+                          "    invoke-direct {v0, p1}, Ljava/lang/ref/WeakReference;-><init>(Ljava/lang/Object;)V\n"
+                          "    iput-object v0, p0, Lcom/lumi/rescue/ImmersiveHelper$VisListener;->activityRef:Ljava/lang/ref/WeakReference;\n"
+                          "    return-void\n"
+                          ".end method\n"
+                          "\n"
+                          ".method public onSystemUiVisibilityChange(I)V\n"
+                          "    .locals 1\n"
+                          "    and-int/lit8 v0, p1, 0x4\n"
+                          "    if-nez v0, :cond_end\n"
+                          "    iget-object v0, p0, Lcom/lumi/rescue/ImmersiveHelper$VisListener;->activityRef:Ljava/lang/ref/WeakReference;\n"
+                          "    invoke-virtual {v0}, Ljava/lang/ref/WeakReference;->get()Ljava/lang/Object;\n"
+                          "    move-result-object v0\n"
+                          "    check-cast v0, Landroid/app/Activity;\n"
+                          "    if-eqz v0, :cond_end\n"
+                          "    invoke-static {v0}, Lcom/lumi/rescue/ImmersiveHelper;->apply(Landroid/app/Activity;)V\n"
+                          "    :cond_end\n"
+                          "    return-void\n"
+                          ".end method\n"
+                      )
+                      helper_smali = (
+                          ".class public final Lcom/lumi/rescue/ImmersiveHelper;\n"
+                          ".super Ljava/lang/Object;\n"
+                          "\n"
+                          ".field private static final ATTACHED:Ljava/util/WeakHashMap;\n"
+                          "\n"
+                          ".method static constructor <clinit>()V\n"
+                          "    .locals 1\n"
+                          "    new-instance v0, Ljava/util/WeakHashMap;\n"
+                          "    invoke-direct {v0}, Ljava/util/WeakHashMap;-><init>()V\n"
+                          "    sput-object v0, Lcom/lumi/rescue/ImmersiveHelper;->ATTACHED:Ljava/util/WeakHashMap;\n"
+                          "    return-void\n"
+                          ".end method\n"
+                          "\n"
+                          ".method public static apply(Landroid/app/Activity;)V\n"
+                          "    .locals 4\n"
+                          "    if-eqz p0, :cond_ret\n"
+                          "    :try_start_all\n"
+                          "    invoke-virtual {p0}, Landroid/app/Activity;->getWindow()Landroid/view/Window;\n"
+                          "    move-result-object v0\n"
+                          "    if-eqz v0, :cond_ret\n"
+                          "    invoke-virtual {v0}, Landroid/view/Window;->getDecorView()Landroid/view/View;\n"
+                          "    move-result-object v1\n"
+                          "    if-eqz v1, :cond_ret\n"
+                          "    sget v2, Landroid/os/Build$VERSION;->SDK_INT:I\n"
+                          "    const/16 v3, 0x1e\n"
+                          "    if-lt v2, v3, :cond_legacy\n"
+                          "    invoke-static {v0}, Lcom/lumi/rescue/ImmersiveHelper$Api30;->apply(Landroid/view/Window;)V\n"
+                          "    :try_end_all\n"
+                          "    return-void\n"
+                          "    :cond_legacy\n"
+                          "    :try_start_leg\n"
+                          "    sget v2, Landroid/os/Build$VERSION;->SDK_INT:I\n"
+                          "    const/16 v3, 0x13\n"
+                          "    if-lt v2, v3, :cond_pre19\n"
+                          "    const/16 v2, 0x1706\n"
+                          "    goto :goto_set\n"
+                          "    :cond_pre19\n"
+                          "    const/16 v3, 0xe\n"
+                          "    if-lt v2, v3, :cond_ret\n"
+                          "    const/16 v2, 0x6\n"
+                          "    :goto_set\n"
+                          "    invoke-virtual {v1, v2}, Landroid/view/View;->setSystemUiVisibility(I)V\n"
+                          "    :try_end_leg\n"
+                          "    return-void\n"
+                          "    :catch_all\n"
+                          "    move-exception v0\n"
+                          "    return-void\n"
+                          "    :catch_leg\n"
+                          "    move-exception v0\n"
+                          "    :cond_ret\n"
+                          "    return-void\n"
+                          "    .catchall {:try_start_all .. :try_end_all} :catch_all\n"
+                          "    .catchall {:try_start_leg .. :try_end_leg} :catch_leg\n"
+                          ".end method\n"
+                          "\n"
+                          ".method public static installListener(Landroid/app/Activity;)V\n"
+                          "    .locals 4\n"
+                          "    if-eqz p0, :cond_end\n"
+                          "    :try_start_l\n"
+                          "    sget v0, Landroid/os/Build$VERSION;->SDK_INT:I\n"
+                          "    const/16 v1, 0xb\n"
+                          "    if-lt v0, v1, :cond_end\n"
+                          "    const/16 v1, 0x1e\n"
+                          "    if-ge v0, v1, :cond_end\n"
+                          "    invoke-virtual {p0}, Landroid/app/Activity;->getWindow()Landroid/view/Window;\n"
+                          "    move-result-object v0\n"
+                          "    if-eqz v0, :cond_end\n"
+                          "    invoke-virtual {v0}, Landroid/view/Window;->getDecorView()Landroid/view/View;\n"
+                          "    move-result-object v1\n"
+                          "    if-eqz v1, :cond_end\n"
+                          "    sget-object v0, Lcom/lumi/rescue/ImmersiveHelper;->ATTACHED:Ljava/util/WeakHashMap;\n"
+                          "    monitor-enter v0\n"
+                          "    :try_start_m\n"
+                          "    invoke-virtual {v0, v1}, Ljava/util/WeakHashMap;->containsKey(Ljava/lang/Object;)Z\n"
+                          "    move-result v2\n"
+                          "    if-eqz v2, :cond_put\n"
+                          "    monitor-exit v0\n"
+                          "    return-void\n"
+                          "    :cond_put\n"
+                          "    sget-object v2, Ljava/lang/Boolean;->TRUE:Ljava/lang/Boolean;\n"
+                          "    invoke-virtual {v0, v1, v2}, Ljava/util/WeakHashMap;->put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;\n"
+                          "    monitor-exit v0\n"
+                          "    :try_end_m\n"
+                          "    new-instance v2, Lcom/lumi/rescue/ImmersiveHelper$VisListener;\n"
+                          "    invoke-direct {v2, p0}, Lcom/lumi/rescue/ImmersiveHelper$VisListener;-><init>(Landroid/app/Activity;)V\n"
+                          "    invoke-virtual {v1, v2}, Landroid/view/View;->setOnSystemUiVisibilityChangeListener(Landroid/view/View$OnSystemUiVisibilityChangeListener;)V\n"
+                          "    goto :cond_end\n"
+                          "    :catch_m\n"
+                          "    move-exception v2\n"
+                          "    monitor-exit v0\n"
+                          "    throw v2\n"
+                          "    :try_end_l\n"
+                          "    .catchall {:try_start_m .. :try_end_m} :catch_m\n"
+                          "    .catchall {:try_start_l .. :try_end_l} :catch_l\n"
+                          "    :catch_l\n"
+                          "    move-exception v0\n"
+                          "    :cond_end\n"
+                          "    return-void\n"
+                          ".end method\n"
+                      )
+                      open(os.path.join(helper_dir, "ImmersiveHelper$Api30.smali"), "w", encoding="utf-8").write(api30_smali)
+                      open(os.path.join(helper_dir, "ImmersiveHelper$VisListener.smali"), "w", encoding="utf-8").write(vis_smali)
+                      open(os.path.join(helper_dir, "ImmersiveHelper.smali"), "w", encoding="utf-8").write(helper_smali)
+
+                  def patch_activity_lifecycle(sm, sup_cls):
+                      helper_ref = "Lcom/lumi/rescue/ImmersiveHelper;"
+                      changed = False
+                      # 1. Hook or add onWindowFocusChanged(Z)V (uses invoke-static/range {p0 .. p0}: zero extra locals!)
+                      focus_pat = re.compile(r'(\.method\s+[^\n]*\bonWindowFocusChanged\(Z\)V\n)(.*?)(\.end method)', re.S)
+                      m_focus = focus_pat.search(sm)
+                      if m_focus:
+                          body = m_focus.group(2)
+                          if helper_ref not in body:
+                              hook = (
+                                  "\n    if-eqz p1, :lumi_focus_skip\n"
+                                  "    invoke-static/range {p0 .. p0}, Lcom/lumi/rescue/ImmersiveHelper;->apply(Landroid/app/Activity;)V\n"
+                                  "    invoke-static/range {p0 .. p0}, Lcom/lumi/rescue/ImmersiveHelper;->installListener(Landroid/app/Activity;)V\n"
+                                  "    :lumi_focus_skip\n"
+                              )
+                              sup_call = re.search(r'invoke-super[^\n]*onWindowFocusChanged\(Z\)V\n', body)
+                              if sup_call:
+                                  pos = sup_call.end()
+                                  new_body = body[:pos] + hook + body[pos:]
+                                  sm = sm[:m_focus.start(2)] + new_body + sm[m_focus.end(2):]
+                                  changed = True
+                      else:
+                          snippet_focus = (
+                              "\n.method public onWindowFocusChanged(Z)V\n"
+                              "    .locals 0\n"
+                              f"    invoke-super {{p0, p1}}, {sup_cls}->onWindowFocusChanged(Z)V\n"
+                              "    if-eqz p1, :lumi_focus_skip\n"
+                              "    invoke-static/range {p0 .. p0}, Lcom/lumi/rescue/ImmersiveHelper;->apply(Landroid/app/Activity;)V\n"
+                              "    invoke-static/range {p0 .. p0}, Lcom/lumi/rescue/ImmersiveHelper;->installListener(Landroid/app/Activity;)V\n"
+                              "    :lumi_focus_skip\n"
+                              "    return-void\n"
+                              ".end method\n"
+                          )
+                          sm = sm + snippet_focus
+                          changed = True
+
+                      # 2. Hook or add onResume()V (uses invoke-static/range {p0 .. p0}: zero extra locals!)
+                      resume_pat = re.compile(r'(\.method\s+[^\n]*\bonResume\(\)V\n)(.*?)(\.end method)', re.S)
+                      m_res = resume_pat.search(sm)
+                      if m_res:
+                          body = m_res.group(2)
+                          if helper_ref not in body:
+                              hook_res = (
+                                  "\n    invoke-static/range {p0 .. p0}, Lcom/lumi/rescue/ImmersiveHelper;->apply(Landroid/app/Activity;)V\n"
+                                  "    invoke-static/range {p0 .. p0}, Lcom/lumi/rescue/ImmersiveHelper;->installListener(Landroid/app/Activity;)V\n"
+                              )
+                              sup_call = re.search(r'invoke-super[^\n]*onResume\(\)V\n', body)
+                              if sup_call:
+                                  pos = sup_call.end()
+                                  new_body = body[:pos] + hook_res + body[pos:]
+                                  sm = sm[:m_res.start(2)] + new_body + sm[m_res.end(2):]
+                                  changed = True
+                      else:
+                          snippet_res = (
+                              "\n.method protected onResume()V\n"
+                              "    .locals 0\n"
+                              f"    invoke-super {{p0}}, {sup_cls}->onResume()V\n"
+                              "    invoke-static/range {p0 .. p0}, Lcom/lumi/rescue/ImmersiveHelper;->apply(Landroid/app/Activity;)V\n"
+                              "    invoke-static/range {p0 .. p0}, Lcom/lumi/rescue/ImmersiveHelper;->installListener(Landroid/app/Activity;)V\n"
+                              "    return-void\n"
+                              ".end method\n"
+                          )
+                          sm = sm + snippet_res
+                          changed = True
+                      return sm, changed
+
+                  candidates = []
+                  if launcher_cls:
+                      if launcher_cls.startswith("."):
+                          launcher_cls = pkg + launcher_cls
+                      elif "." not in launcher_cls and pkg:
+                          launcher_cls = pkg + "." + launcher_cls
+                      candidates.append(launcher_cls.replace(".", "/") + ".smali")
+                  for root_dir, _, files in os.walk("work/dec"):
+                      if os.path.basename(root_dir).startswith("smali"):
+                          target_files = [os.path.join(root_dir, c) for c in candidates if os.path.isfile(os.path.join(root_dir, c))]
+                          if not target_files and pkg:
+                              pkg_dir = os.path.join(root_dir, pkg.replace(".", "/"))
+                              if os.path.isdir(pkg_dir):
+                                  for f in os.listdir(pkg_dir):
+                                      if f.endswith("Activity.smali"):
+                                          target_files.append(os.path.join(pkg_dir, f))
+                          patched_any = False
+                          for cand in target_files:
+                              sm = open(cand, "r", encoding="utf-8").read()
+                              m_sup = re.search(r'^\.super\s+(L[^;]+;)', sm, re.MULTILINE)
+                              if m_sup:
+                                  new_sm, changed = patch_activity_lifecycle(sm, m_sup.group(1))
+                                  if changed:
+                                      open(cand, "w", encoding="utf-8").write(new_sm)
+                                      patched_any = True
+                                      print("Inyectado ImmersiveHelper (onResume + onWindowFocusChanged) en:", cand)
+                          if patched_any:
+                              write_immersive_helper(root_dir)
+                              print("Generado com.lumi.rescue.ImmersiveHelper en:", root_dir)
+                              break
+              except Exception as exc:
+                  print("Aviso activity.immersive:", exc)
+          PY
+          java -jar work/apktool.jar b work/dec -o work/rescued_raw.apk
+          cat <<'PY' > work/repack_and_verify.py
+          import hashlib
+          import json
+          import os
+          import struct
+          import sys
+          import zipfile
+          import zlib
+
+          SIG_FILES = ("META-INF/MANIFEST.MF",)
+
+          def is_v1_sig(name: str) -> bool:
+              u = name.upper()
+              return u.startswith("META-INF/") and (
+                  u == "META-INF/MANIFEST.MF" or u.endswith(".SF") or u.endswith(".RSA") or u.endswith(".DSA") or u.endswith(".EC")
+              )
+
+          def find_eocd(data: bytes) -> int:
+              start = max(0, len(data) - 65557)
+              for i in range(len(data) - 22, start - 1, -1):
+                  if data[i:i+4] == b"PK\x05\x06":
+                      return i
+              return -1
+
+          def parse_raw_zip(path: str):
+              with open(path, "rb") as f:
+                  data = f.read()
+              eocd = find_eocd(data)
+              if eocd < 0:
+                  raise ValueError(f"EOCD no encontrado en {path}")
+              total_entries = struct.unpack_from("<H", data, eocd + 10)[0]
+              cd_size = struct.unpack_from("<I", data, eocd + 12)[0]
+              cd_offset = struct.unpack_from("<I", data, eocd + 16)[0]
+              pos = cd_offset
+              entries = []
+              for _ in range(total_entries):
+                  if pos + 46 > len(data) or data[pos:pos+4] != b"PK\x01\x02":
+                      break
+                  flags, method, mod_time, mod_date, crc, comp_size, uncomp_size, name_len, extra_len, comment_len = struct.unpack_from(
+                      "<HHHHIIIHHH", data, pos + 8
+                  )
+                  lfh_offset = struct.unpack_from("<I", data, pos + 42)[0]
+                  name_bytes = data[pos + 46 : pos + 46 + name_len]
+                  name = name_bytes.decode("utf-8", errors="replace")
+                  pos += 46 + name_len + extra_len + comment_len
+                  if data[lfh_offset:lfh_offset+4] != b"PK\x03\x04":
+                      raise ValueError(f"LFH inválido para {name}")
+                  l_name_len, l_extra_len = struct.unpack_from("<HH", data, lfh_offset + 26)
+                  data_start = lfh_offset + 30 + l_name_len + l_extra_len
+                  raw_payload = data[data_start : data_start + comp_size]
+                  entries.append({
+                      "name": name,
+                      "name_bytes": name_bytes,
+                      "flags": flags,
+                      "method": method,
+                      "mod_time": mod_time,
+                      "mod_date": mod_date,
+                      "crc": crc,
+                      "comp_size": comp_size,
+                      "uncomp_size": uncomp_size,
+                      "data_start": data_start,
+                      "raw_payload": raw_payload,
+                  })
+              return entries
+
+          def inflate_entry(entry) -> bytes:
+              if entry["method"] == 0:
+                  return entry["raw_payload"]
+              if entry["method"] == 8:
+                  return zlib.decompress(entry["raw_payload"], -zlib.MAX_WBITS)
+              raise ValueError(f"Método ZIP no soportado ({entry['method']}) en {entry['name']}")
+
+          def verify_dex_checksums(dex_bytes: bytes, name: str):
+              if len(dex_bytes) < 40 or dex_bytes[:4] != b"dex\n":
+                  raise ValueError(f"Cabecera DEX inválida en {name}")
+              stored_adler = struct.unpack_from("<I", dex_bytes, 8)[0]
+              calc_adler = zlib.adler32(dex_bytes[12:]) & 0xFFFFFFFF
+              if stored_adler != calc_adler:
+                  raise ValueError(f"Adler32 DEX inválido en {name}")
+              stored_sha1 = dex_bytes[12:32]
+              calc_sha1 = hashlib.sha1(dex_bytes[32:]).digest()
+              if stored_sha1 != calc_sha1:
+                  raise ValueError(f"SHA-1 DEX inválido en {name}")
+
+          def repack_raw_aligned():
+              orig_entries = [e for e in parse_raw_zip("work/in/input.apk") if not is_v1_sig(e["name"])]
+              with zipfile.ZipFile("work/rescued_raw.apk", "r") as zraw:
+                  new_dex = {
+                      n: zraw.read(n)
+                      for n in zraw.namelist()
+                      if n.endswith(".dex") and "/" not in n
+                  }
+              for dname, dbytes in new_dex.items():
+                  verify_dex_checksums(dbytes, dname)
+
+              items = []
+              seen = set()
+              for e in orig_entries:
+                  name = e["name"]
+                  seen.add(name)
+                  if name in new_dex:
+                      dbytes = new_dex[name]
+                      orig_bytes = inflate_entry(e)
+                      if dbytes == orig_bytes:
+                          items.append((e, None))
+                      else:
+                          items.append((e, dbytes))
+                  else:
+                      items.append((e, None))
+
+              for dname in sorted(new_dex.keys()):
+                  if dname not in seen:
+                      synthetic = {
+                          "name": dname,
+                          "name_bytes": dname.encode("utf-8"),
+                          "flags": 0x0800 if len(dname.encode("utf-8")) != len(dname) else 0,
+                          "method": 8,
+                          "mod_time": 0,
+                          "mod_date": 0x4021,
+                          "data_start": -1,
+                      }
+                      items.append((synthetic, new_dex[dname]))
+
+              out_path = "work/rescued_unsigned.apk"
+              cd_records = []
+              offset = 0
+              with open(out_path, "wb") as f:
+                  for meta, replaced_bytes in items:
+                      name_bytes = meta["name_bytes"]
+                      flags = meta["flags"]
+                      if len(name_bytes) != len(meta["name"]):
+                          flags |= 0x0800
+                      if replaced_bytes is None:
+                          method = meta["method"]
+                          crc = meta["crc"]
+                          comp_size = meta["comp_size"]
+                          uncomp_size = meta["uncomp_size"]
+                          payload = meta["raw_payload"]
+                      else:
+                          method = meta["method"]
+                          crc = zlib.crc32(replaced_bytes) & 0xFFFFFFFF
+                          uncomp_size = len(replaced_bytes)
+                          if method == 0:
+                              payload = replaced_bytes
+                          else:
+                              co = zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -zlib.MAX_WBITS)
+                              payload = co.compress(replaced_bytes) + co.flush()
+                          comp_size = len(payload)
+
+                      align_unit = 1
+                      if method == 0:
+                          if meta["name"].lower().endswith(".so") and meta.get("data_start", -1) >= 0 and meta["data_start"] % 4096 == 0:
+                              align_unit = 16384
+                          else:
+                              align_unit = 4
+                      extra_len = 0
+                      if align_unit > 1:
+                          rem = (offset + 30 + len(name_bytes)) % align_unit
+                          if rem != 0:
+                              extra_len = align_unit - rem
+                      extra = b"\x00" * extra_len
+
+                      lfh = struct.pack(
+                          "<IHHHHHIIIHH",
+                          0x04034B50, 20, flags, method, meta["mod_time"], meta["mod_date"],
+                          crc, comp_size, uncomp_size, len(name_bytes), extra_len
+                      )
+                      f.write(lfh)
+                      f.write(name_bytes)
+                      if extra_len > 0:
+                          f.write(extra)
+                      f.write(payload)
+
+                      cd_records.append((name_bytes, flags, method, meta["mod_time"], meta["mod_date"], crc, comp_size, uncomp_size, offset))
+                      offset += len(lfh) + len(name_bytes) + extra_len + comp_size
+
+                  cd_start = offset
+                  for name_bytes, flags, method, mod_time, mod_date, crc, comp_size, uncomp_size, lfh_off in cd_records:
+                      cdh = struct.pack(
+                          "<IHHHHHHIIIHHHHHII",
+                          0x02014B50, 20, 20, flags, method, mod_time, mod_date,
+                          crc, comp_size, uncomp_size, len(name_bytes), 0, 0, 0, 0, 0, lfh_off
+                      )
+                      f.write(cdh)
+                      f.write(name_bytes)
+                      offset += len(cdh) + len(name_bytes)
+
+                  cd_size = offset - cd_start
+                  eocd = struct.pack(
+                      "<IHHHHIIH",
+                      0x06054B50, 0, 0, len(cd_records), len(cd_records), cd_size, cd_start, 0
+                  )
+                  f.write(eocd)
+              print(f"APK sin firmar reconstruido con bytes crudos y alineación STORED: {len(cd_records)} entradas")
+
+          def verify_gate():
+              out_path = "work/rescued_unsigned.apk"
+              errors = []
+              try:
+                  with open("work/in/recipe.json", "r", encoding="utf-8") as rf:
+                      ops = set(json.load(rf).get("operations", []))
+              except Exception:
+                  ops = set()
+
+              dex_allowed = any(o.startswith("dex.") or o == "activity.immersive" for o in ops)
+
+              def is_intended(name: str) -> bool:
+                  if dex_allowed and name.endswith(".dex") and "/" not in name:
+                      return True
+                  return False
+
+              try:
+                  with zipfile.ZipFile(out_path, "r") as zout:
+                      bad = zout.testzip()
+                      if bad is not None:
+                          errors.append(f"ZIP corrupto en entrada: {bad}")
+              except Exception as exc:
+                  errors.append(f"ZIP ilegible: {exc}")
+
+              orig_entries = [e for e in parse_raw_zip("work/in/input.apk") if not is_v1_sig(e["name"])]
+              cand_entries = [e for e in parse_raw_zip(out_path) if not is_v1_sig(e["name"])]
+              cand_map = {e["name"]: e for e in cand_entries}
+              cand_index = {e["name"]: i for i, e in enumerate(cand_entries)}
+
+              # Check 4-byte alignment on ALL STORED entries in candidate
+              stored_count = 0
+              for ce in cand_entries:
+                  if ce["method"] == 0:
+                      stored_count += 1
+                      if ce["data_start"] < 30 or (ce["data_start"] % 4) != 0:
+                          errors.append(f"Alineación a 4 bytes rota en STORED {ce['name']} (offset={ce['data_start']})")
+
+              last_idx = -1
+              for oe in orig_entries:
+                  name = oe["name"]
+                  ce = cand_map.get(name)
+                  if ce is None:
+                      errors.append(f"Falta entrada original: {name}")
+                      continue
+                  idx = cand_index[name]
+                  if idx <= last_idx:
+                      errors.append(f"Orden relativo alterado en {name}")
+                  last_idx = idx
+
+                  intended = is_intended(name)
+                  if oe["method"] == 0 and ce["method"] != 0:
+                      errors.append(f"{name} era STORED y salió método={ce['method']}")
+                  if not intended:
+                      if ce["method"] != oe["method"]:
+                          errors.append(f"Cambio inesperado de método en {name}: {oe['method']} -> {ce['method']}")
+                      if ce["uncomp_size"] != oe["uncomp_size"]:
+                          errors.append(f"Cambio inesperado de tamaño en {name}: {oe['uncomp_size']} -> {ce['uncomp_size']}")
+                      if ce["crc"] != oe["crc"]:
+                          errors.append(f"Cambio inesperado de CRC en {name}: {oe['crc']:08x} -> {ce['crc']:08x}")
+                      o_sha = hashlib.sha256(inflate_entry(oe)).hexdigest()
+                      c_sha = hashlib.sha256(inflate_entry(ce)).hexdigest()
+                      if o_sha != c_sha:
+                          errors.append(f"Cambio inesperado de SHA-256 en {name}")
+
+              for ce in cand_entries:
+                  if ce["name"] not in {o["name"] for o in orig_entries} and not is_intended(ce["name"]):
+                      errors.append(f"Entrada añadida no permitida en whitelist: {ce['name']}")
+
+              if errors:
+                  print("PUERTA DE VERIFICACION RUTA B: BLOQUEADA")
+                  for err in errors:
+                      print(" -", err)
+                  if os.path.exists(out_path):
+                      os.remove(out_path)
+                  sys.exit(1)
+
+              print(
+                  f"PUERTA DE VERIFICACION RUTA B OK: {len(orig_entries)} entradas en orden, "
+                  f"{stored_count} STORED alineadas a 4B, CRC/SHA-256 intactos"
+              )
+
+          if __name__ == "__main__":
+              mode = sys.argv[1] if len(sys.argv) > 1 else "all"
+              if mode in ("repack", "all"):
+                  repack_raw_aligned()
+              if mode in ("verify", "all"):
+                  verify_gate()
+          PY
+          python3 work/repack_and_verify.py repack
+
+      - name: Puerta de verificación antes de subir (STORED, orden, CRC, SHA-256, alineación 4B)
+        run: |
+          python3 work/repack_and_verify.py verify
+
+      - name: Subir APK sin firmar (la firma se hace localmente en el teléfono)
+        uses: actions/upload-artifact@v4
+        with:
+          name: LUMI-RESCUE-APK
+          retention-days: 1
+          path: work/rescued_unsigned.apk
